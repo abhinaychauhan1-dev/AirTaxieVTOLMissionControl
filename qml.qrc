@@ -1,0 +1,8 @@
+<RCC>
+    <qresource prefix="/qt/qml/AirTaxi">
+        <file>qml/Main.qml</file>
+        <file>qml/MetricTile.qml</file>
+        <file>qml/MissionScene.qml</file>
+        <file>qml/PhaseRail.qml</file>
+    </qresource>
+</RCC>
