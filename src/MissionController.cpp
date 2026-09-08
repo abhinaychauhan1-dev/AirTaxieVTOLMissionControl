@@ -1,13 +1,32 @@
+/**
+ * @file     : MissionController.cpp
+ * @brief    : Implements the eVTOL mission state machine.
+ * @details  : Simulates departure/arrival telemetry on an 80ms timer, tracks
+ * UTM clearance and safety-gate state, monitors 4D trajectory conformance
+ * against a corridor derived from great-circle waypoints, and evaluates
+ * energy-based diversion feasibility against a mandatory touchdown reserve.
+ * @author   : Abhinay Chauhan (email: chauhan089306@gmail.com)
+ * @version  : 1.0.0
+ *
+ * Copyright (c) 2026
+ * All rights reserved.
+ */
+
 #include "MissionController.h"
 
 #include <QDateTime>
+#include <QThread>
 #include <QtMath>
+#include <algorithm>
+#include <cmath>
 
 MissionController::MissionController(QObject *parent)
     : QObject(parent)
 {
     m_timer.setInterval(80);
     connect(&m_timer, &QTimer::timeout, this, &MissionController::updateTelemetry);
+    m_resolutionTimer.setSingleShot(true);
+    connect(&m_resolutionTimer, &QTimer::timeout, this, &MissionController::handleResolutionTimeout);
     configureOperation();
     appendEvent(QStringLiteral("System initialized; UTM link available"));
 }
@@ -31,6 +50,14 @@ QString MissionController::clearanceId() const { return m_clearanceId; }
 QString MissionController::riskLevel() const { return m_riskLevel; }
 QString MissionController::advisory() const { return m_advisory; }
 QStringList MissionController::eventLog() const { return m_eventLog; }
+MissionController::ConformanceStatus MissionController::conformanceStatus() const noexcept { return m_conformanceStatus; }
+double MissionController::lateralDeviationMeters() const noexcept { return m_lateralDeviationMeters; }
+double MissionController::verticalDeviationFeet() const noexcept { return m_verticalDeviationFeet; }
+double MissionController::busVoltage() const noexcept { return m_busVoltage; }
+double MissionController::currentDraw() const noexcept { return m_currentDraw; }
+double MissionController::instantaneousPowerWatts() const noexcept { return m_busVoltage * m_currentDraw; }
+bool MissionController::divertRecommended() const noexcept { return m_divertRecommended; }
+QString MissionController::divertReason() const { return m_divertReason; }
 
 QVariantList MissionController::phases() const
 {
@@ -228,7 +255,34 @@ void MissionController::configureOperation()
         m_groundSpeed = 118.0;
         m_verticalSpeed = -1.8;
     }
+
+    configureCorridor();
+    m_resolutionTimer.stop();
+    m_conformanceStatus = ConformanceStatus::Nominal;
+    m_lateralDeviationMeters = 0.0;
+    m_verticalDeviationFeet = 0.0;
+    m_divertRecommended = false;
+    m_divertReason.clear();
 }
+
+void MissionController::configureCorridor()
+{
+    // Downtown Manhattan Heliport <-> East 34th Street Heliport, matching the GCS map overlay.
+    QList<CorridorWaypoint4D> departureWaypoints = {
+        {40.7012, -74.0090, 0.0, 0},
+        {40.7128, -74.0060, 1500.0, 0},
+        {40.7484, -73.9857, 1700.0, 0},
+        {40.7423, -73.9718, 0.0, 0}
+    };
+
+    QList<CorridorWaypoint4D> waypoints = departureWaypoints;
+    if (m_operation != QStringLiteral("Departure"))
+        std::reverse(waypoints.begin(), waypoints.end());
+
+    constexpr qint64 kAssumedTransitDurationMs = 10 * 60 * 1000;
+    m_corridorWaypoints = stampSchedule(waypoints, QDateTime::currentMSecsSinceEpoch(), kAssumedTransitDurationMs);
+}
+
 
 void MissionController::updateTelemetry()
 {
@@ -308,4 +362,183 @@ void MissionController::updateSafetyState()
 double MissionController::interpolate(double start, double end, double progress)
 {
     return start + (end - start) * progress;
+}
+
+void MissionController::setBusVoltage(double voltage)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (qFuzzyCompare(m_busVoltage, voltage))
+        return;
+    m_busVoltage = voltage;
+    emit powerChanged();
+}
+
+void MissionController::setCurrentDraw(double current)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (qFuzzyCompare(m_currentDraw, current))
+        return;
+    m_currentDraw = current;
+    emit powerChanged();
+}
+
+/** @brief Compares current position/altitude/time against the active corridor. */
+void MissionController::checkTrajectoryConformance(double currentLat, double currentLon, double currentAlt, qint64 currentTimeMs)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+
+    if (m_corridorWaypoints.size() < 2 || m_conformanceStatus == ConformanceStatus::NonConforming)
+        return;
+
+    int segmentIndex = 0;
+    for (int i = 0; i < m_corridorWaypoints.size() - 1; ++i) {
+        if (currentTimeMs >= m_corridorWaypoints.at(i).timeMs)
+            segmentIndex = i;
+    }
+
+    const CorridorWaypoint4D &start = m_corridorWaypoints.at(segmentIndex);
+    const CorridorWaypoint4D &end = m_corridorWaypoints.at(segmentIndex + 1);
+
+    m_lateralDeviationMeters = std::abs(crossTrackDistanceMeters(currentLat, currentLon,
+                                                                  start.latitude, start.longitude,
+                                                                  end.latitude, end.longitude));
+
+    const qint64 segmentDurationMs = end.timeMs - start.timeMs;
+    const double timeFraction = segmentDurationMs > 0
+        ? qBound(0.0, static_cast<double>(currentTimeMs - start.timeMs) / static_cast<double>(segmentDurationMs), 1.0)
+        : 0.0;
+    const double expectedAltitudeFeet = interpolate(start.altitudeFeet, end.altitudeFeet, timeFraction);
+    m_verticalDeviationFeet = std::abs(currentAlt - expectedAltitudeFeet);
+
+    const bool withinBounds = m_lateralDeviationMeters <= kLateralConformanceLimitMeters
+                            && m_verticalDeviationFeet <= kVerticalConformanceLimitFeet;
+
+    if (withinBounds) {
+        if (m_conformanceStatus == ConformanceStatus::ContingencyAlert) {
+            m_resolutionTimer.stop();
+            m_conformanceStatus = ConformanceStatus::Nominal;
+            appendEvent(QStringLiteral("Trajectory conformance restored within resolution window"));
+            emit conformanceChanged();
+        }
+        return;
+    }
+
+    if (m_conformanceStatus == ConformanceStatus::Nominal) {
+        m_conformanceStatus = ConformanceStatus::ContingencyAlert;
+        m_resolutionTimer.start(kResolutionWindowMs);
+        appendEvent(QStringLiteral("Trajectory deviation detected: lateral %1 m, vertical %2 ft; resolution window started")
+                        .arg(m_lateralDeviationMeters, 0, 'f', 1)
+                        .arg(m_verticalDeviationFeet, 0, 'f', 1));
+    }
+    emit conformanceChanged();
+}
+
+void MissionController::handleResolutionTimeout()
+{
+    if (m_conformanceStatus != ConformanceStatus::ContingencyAlert)
+        return;
+
+    m_conformanceStatus = ConformanceStatus::NonConforming;
+    appendEvent(QStringLiteral("Non-conformance declared: corridor deviation unresolved after %1 s")
+                    .arg(kResolutionWindowMs / 1000));
+    emit conformanceChanged();
+    emit nonConformanceDeclared();
+}
+
+double MissionController::estimateEnergyRequiredPercent(double distanceKm, double headwindKnots) const
+{
+    constexpr double kBaseConsumptionPercentPerKm = 0.6;
+    const double windFactor = qBound(0.5, 1.0 + headwindKnots / 100.0, 1.8);
+    return qMax(0.0, distanceKm) * kBaseConsumptionPercentPerKm * windFactor;
+}
+
+/** @brief Checks whether the primary/alternate vertiport is reachable with mandatory reserve. */
+void MissionController::evaluateDiversionFeasibility(double remainingSoc, double distanceToDestKm, double distanceToAlternateKm, double headwindKnots)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+
+    const double energyToDestPercent = estimateEnergyRequiredPercent(distanceToDestKm, headwindKnots);
+    const double energyToAlternatePercent = estimateEnergyRequiredPercent(distanceToAlternateKm, headwindKnots);
+
+    const double projectedSocAtDest = remainingSoc - energyToDestPercent;
+    const double projectedSocAtAlternate = remainingSoc - energyToAlternatePercent;
+
+    const bool destinationReachableWithReserve = projectedSocAtDest >= kMandatoryReserveSocPercent;
+    const bool alternateReachableWithReserve = projectedSocAtAlternate >= kMandatoryReserveSocPercent;
+    const bool shouldDivert = !destinationReachableWithReserve;
+
+    if (shouldDivert == m_divertRecommended)
+        return;
+
+    m_divertRecommended = shouldDivert;
+    if (m_divertRecommended) {
+        m_divertReason = alternateReachableWithReserve
+            ? QStringLiteral("Primary vertiport unreachable with mandatory reserve; divert to alternate")
+            : QStringLiteral("Primary vertiport unreachable with mandatory reserve; alternate also below reserve");
+        appendEvent(QStringLiteral("Energy safety gate: %1 (projected dest SoC %2%, alt SoC %3%)")
+                        .arg(m_divertReason)
+                        .arg(projectedSocAtDest, 0, 'f', 1)
+                        .arg(projectedSocAtAlternate, 0, 'f', 1));
+    } else {
+        m_divertReason.clear();
+        appendEvent(QStringLiteral("Energy safety gate: primary vertiport reachable with mandatory reserve"));
+    }
+    emit divertRecommendedChanged();
+}
+
+double MissionController::haversineDistanceMeters(double lat1, double lon1, double lat2, double lon2)
+{
+    constexpr double kEarthRadiusMeters = 6371000.0;
+    const double phi1 = qDegreesToRadians(lat1);
+    const double phi2 = qDegreesToRadians(lat2);
+    const double dPhi = qDegreesToRadians(lat2 - lat1);
+    const double dLambda = qDegreesToRadians(lon2 - lon1);
+
+    const double a = qSin(dPhi / 2.0) * qSin(dPhi / 2.0)
+                    + qCos(phi1) * qCos(phi2) * qSin(dLambda / 2.0) * qSin(dLambda / 2.0);
+    return kEarthRadiusMeters * 2.0 * qAtan2(qSqrt(a), qSqrt(1.0 - a));
+}
+
+double MissionController::bearingRadians(double lat1, double lon1, double lat2, double lon2)
+{
+    const double phi1 = qDegreesToRadians(lat1);
+    const double phi2 = qDegreesToRadians(lat2);
+    const double dLambda = qDegreesToRadians(lon2 - lon1);
+
+    const double y = qSin(dLambda) * qCos(phi2);
+    const double x = qCos(phi1) * qSin(phi2) - qSin(phi1) * qCos(phi2) * qCos(dLambda);
+    return qAtan2(y, x);
+}
+
+/** @brief Signed lateral distance from point (lat,lon) to the great-circle segment lat1/lon1 -> lat2/lon2. */
+double MissionController::crossTrackDistanceMeters(double lat, double lon, double lat1, double lon1, double lat2, double lon2)
+{
+    constexpr double kEarthRadiusMeters = 6371000.0;
+    const double angularDist13 = haversineDistanceMeters(lat1, lon1, lat, lon) / kEarthRadiusMeters;
+    const double bearing13 = bearingRadians(lat1, lon1, lat, lon);
+    const double bearing12 = bearingRadians(lat1, lon1, lat2, lon2);
+
+    return qAsin(qSin(angularDist13) * qSin(bearing13 - bearing12)) * kEarthRadiusMeters;
+}
+
+/** @brief Assigns each waypoint a timestamp proportional to its cumulative great-circle distance. */
+QList<MissionController::CorridorWaypoint4D> MissionController::stampSchedule(QList<CorridorWaypoint4D> waypoints, qint64 startMs, qint64 durationMs)
+{
+    if (waypoints.isEmpty())
+        return waypoints;
+
+    QList<double> cumulativeDistance;
+    cumulativeDistance.append(0.0);
+    double totalDistance = 0.0;
+    for (int i = 1; i < waypoints.size(); ++i) {
+        totalDistance += haversineDistanceMeters(waypoints.at(i - 1).latitude, waypoints.at(i - 1).longitude,
+                                                  waypoints.at(i).latitude, waypoints.at(i).longitude);
+        cumulativeDistance.append(totalDistance);
+    }
+
+    for (int i = 0; i < waypoints.size(); ++i) {
+        const double fraction = totalDistance > 0.0 ? cumulativeDistance.at(i) / totalDistance : 0.0;
+        waypoints[i].timeMs = startMs + static_cast<qint64>(fraction * static_cast<double>(durationMs));
+    }
+    return waypoints;
 }

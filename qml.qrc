@@ -4,5 +4,7 @@
         <file>qml/MetricTile.qml</file>
         <file>qml/MissionScene.qml</file>
         <file>qml/PhaseRail.qml</file>
+        <file>qml/PrimaryFlightDisplay.qml</file>
+        <file>qml/GeoMissionMap.qml</file>
     </qresource>
 </RCC>

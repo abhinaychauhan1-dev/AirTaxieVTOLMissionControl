@@ -1,3 +1,19 @@
+/*!
+ * @file     : MissionScene.qml
+ * \brief Plan-view situational-awareness panel: animated vehicle marker,
+ * authorized corridor boundary, waypoint route, and vertiport pad.
+ *
+ * Route/corridor geometry is derived proportionally from the panel's own
+ * height (not hardcoded pixels) so it renders correctly at any size the
+ * host layout assigns to it. Driven entirely by the "mission" context property.
+ *
+ * @author   : Abhinay Chauhan (email: chauhan089306@gmail.com)
+ * @version  : 1.0.0
+ *
+ * Copyright (c) 2026
+ * All rights reserved.
+ */
+
 import QtQuick
 import QtQuick.Layouts
 
@@ -18,8 +34,8 @@ Rectangle {
     readonly property real horizontalRange: Math.min(width * 0.22, 180)
     readonly property real routeCenterX: width / 2
     readonly property real routeTouchdownY: pad.y - 23
-    readonly property real routeTransitionY: Math.max(145, pad.y - height * 0.34)
-    readonly property real routeCruiseY: Math.max(105, routeTransitionY - 70)
+    readonly property real routeTransitionY: Math.max(height * 0.38, pad.y - height * 0.34)
+    readonly property real routeCruiseY: Math.max(height * 0.26, routeTransitionY - height * 0.18)
     readonly property real routeCorridorX: routeCenterX
                                                   + (mission.operation === "Departure" ? horizontalRange : -horizontalRange)
     readonly property real aircraftRouteX: {
@@ -102,7 +118,7 @@ Rectangle {
         Rectangle {
             required property int index
             x: 48
-            y: scene.height * 0.13 + index * scene.height * 0.105
+            y: 68 + index * Math.max(20, (scene.height - 100) / 5)
             width: scene.width - 96
             height: 1
             color: "#385059"
@@ -114,7 +130,7 @@ Rectangle {
                 text: (500 - index * 100) + " m"
                 color: scene.mutedColor
                 font.family: "Cascadia Mono"
-                font.pixelSize: 8
+                font.pixelSize: 10
             }
         }
     }
@@ -138,7 +154,7 @@ Rectangle {
             text: mission.clearanceGranted ? "AUTHORIZED VOLUME" : "VOLUME NOT AUTHORIZED"
             color: corridor.border.color
             font.family: "Bahnschrift"
-            font.pixelSize: 9
+            font.pixelSize: 11
             font.weight: Font.DemiBold
         }
     }
@@ -197,13 +213,14 @@ Rectangle {
     }
 
     Text {
-        x: mission.operation === "Departure" ? scene.width / 2 + scene.horizontalRange - width
-                                              : scene.width / 2 - scene.horizontalRange
-        y: Math.max(78, pad.y - scene.height * 0.34 - 94)
+        x: Math.min(mission.operation === "Departure" ? scene.width / 2 + scene.horizontalRange - width
+                                              : scene.width / 2 - scene.horizontalRange,
+                    scene.width - width - 12)
+        y: Math.max(74, pad.y - scene.height * 0.34 - scene.height * 0.28)
         text: mission.operation === "Departure" ? "ECHO-2  →" : "→  WHISKEY-1"
         color: mission.clearanceGranted ? scene.mintColor : scene.mutedColor
         font.family: "Cascadia Mono"
-        font.pixelSize: 10
+        font.pixelSize: 12
         font.weight: Font.DemiBold
     }
 
@@ -226,7 +243,7 @@ Rectangle {
                 : "FINAL VERTICAL PROFILE"
             color: mission.clearanceGranted ? scene.mintColor : scene.mutedColor
             font.family: "Bahnschrift"
-            font.pixelSize: 9
+            font.pixelSize: 11
             font.weight: Font.DemiBold
         }
     }
@@ -295,7 +312,7 @@ Rectangle {
 
         Rectangle { anchors.centerIn: parent; width: parent.width; height: parent.height; radius: width / 2; color: "#26343a"; border.color: scene.accentColor; border.width: 2 }
         Rectangle { anchors.centerIn: parent; width: parent.width - 24; height: parent.height - 16; radius: width / 2; color: "transparent"; border.color: "#627279"; border.width: 1 }
-        Text { anchors.centerIn: parent; text: "V-04"; color: scene.textColor; font.family: "Bahnschrift"; font.pixelSize: 19; font.weight: Font.Bold }
+        Text { anchors.centerIn: parent; text: "V-04"; color: scene.textColor; font.family: "Bahnschrift"; font.pixelSize: 21; font.weight: Font.Bold }
     }
 
     RowLayout {
