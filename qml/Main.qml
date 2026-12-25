@@ -277,14 +277,14 @@ ApplicationWindow {
             radius: 6
             color: root.surface
             border.color: root.border
-            clip: true
+            clip: false
 
             Flickable {
                 anchors.fill: parent
                 anchors.margins: 14
                 contentWidth: width
-                contentHeight: leftColumn.implicitHeight
-                clip: true
+                contentHeight: leftColumn.implicitHeight + 12
+                clip: false
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollIndicator.vertical: ScrollIndicator {}
 
